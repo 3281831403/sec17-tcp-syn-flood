@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 
 ERROR = "invalid syn guard request"
 STAGES = ("document", "segment", "cookie", "backlog", "emit")
@@ -104,7 +105,7 @@ def parse_stack(document):
         _fail()
     floor = _count(policy["mss_floor"], MIN_MSS, MAX_MSS)
     ceiling = _count(policy["mss_ceiling"], MIN_MSS, MAX_MSS)
-    if floor > ceiling:
+    if floor >= ceiling:
         _fail()
     budget = _count(policy["retransmit_budget"], 0, 8)
     exempt = document["exempt"]
@@ -206,12 +207,16 @@ def _cookie_parts(cookie):
 
 
 def _tag(state, fields, stamp):
+    # Binding material follows the contract order exactly:
+    # key, issue time, source address, source port, destination address,
+    # destination port -- the full four-tuple plus the cookie issuance time.
     material = ":".join(
         [
             state["secret"],
             str(stamp),
             fields["src"],
             str(fields["sport"]),
+            fields["dst"],
             str(fields["dport"]),
         ]
     )
@@ -256,7 +261,8 @@ def backlog_after(state, segment):
 
 
 def _segment_reason(state, fields):
-    if fields["mss"] < state["floor"] or fields["mss"] >= state["ceiling"]:
+    # The allowed segment length is the closed interval [floor, ceiling].
+    if fields["mss"] < state["floor"] or fields["mss"] > state["ceiling"]:
         return "bad_mss"
     if fields["kind"] == "syn" and fields["cookie"]:
         return "bad_cookie"
@@ -266,27 +272,39 @@ def _segment_reason(state, fields):
 
 
 def _cookie_reason(state, fields):
+    # Checks run in the contract order: version, freshness (issue time not in
+    # the future), lifetime (age strictly greater than ttl is expired), and
+    # finally the exact eight-character four-tuple-bound tag.
     version, stamp, tag = _cookie_parts(fields["cookie"])
-    if version < 1:
+    if version != 1:
         return "cookie_version"
     age = fields["timestamp"] - stamp
     if age < 0:
         return "cookie_future"
-    if age >= state["ttl"]:
+    if age > state["ttl"]:
         return "cookie_expired"
-    if tag[:4] != _tag(state, fields, stamp)[:4]:
+    expected = _tag(state, fields, stamp)
+    if not hmac.compare_digest(tag, expected):
         return "cookie_mismatch"
     return ""
 
 
-def _backlog_reason(state, fields):
-    if fields["kind"] != "syn":
-        return ""
-    if fields["retransmits"] >= state["budget"]:
-        return "syn_flood"
-    if fields["half_open"] > state["max_half_open"]:
-        return "backlog_full"
-    return ""
+def _syn_decision(state, fields):
+    """Decide one validated SYN in the contract's fixed order.
+
+    Returns ``(outcome, reason)`` where outcome is one of:
+    ``"exempt"`` (trusted ``(src, sport)``: not counted, no budget check),
+    ``"flood"`` (retransmits strictly over the budget),
+    ``"full"`` (current half-open count has reached the cap; the caller
+    applies the configured mode), or ``"admit"`` (room in the queue).
+    """
+    if is_exempt(state, fields["src"], fields["sport"]):
+        return "exempt", ""
+    if fields["retransmits"] > state["budget"]:
+        return "flood", "syn_flood"
+    if fields["half_open"] >= state["max_half_open"]:
+        return "full", "backlog_full"
+    return "admit", ""
 
 
 def _dropped(stage, reason):
@@ -335,25 +353,35 @@ def run_segment(document, segment):
             "mode": state["mode"],
             "mss": fields["mss"],
         }
-    reason = _backlog_reason(state, fields)
-    if reason:
-        if reason == "backlog_full":
-            cookie = mint_cookie(document, fields["src"], fields["sport"], fields["dst"],
-                                 fields["dport"], fields["timestamp"])
-            return {
-                "state": "challenged",
-                "stage": "backlog",
-                "reason": reason,
-                "stages": list(STAGES[:4]),
-                "action": "cookie",
-                "src": fields["src"],
-                "sport": fields["sport"],
-                "cookie": cookie,
-                "backlog": fields["half_open"],
-                "mode": state["mode"],
-                "mss": fields["mss"],
-            }
+    decision, reason = _syn_decision(state, fields)
+    if decision == "flood":
         return _dropped("backlog", reason)
+    if decision == "full":
+        # The queue is at its cap: the configured mode decides.  In drop mode
+        # the segment is rejected and the rollback report clears every output
+        # field; in cookie mode the listener answers a stateless challenge and
+        # mints a fresh four-tuple-bound cookie, reporting only up to the
+        # queue stage (the challenge does not occupy a half-open slot).
+        if state["mode"] == "drop":
+            return _dropped("backlog", "backlog_full")
+        cookie = mint_cookie(document, fields["src"], fields["sport"], fields["dst"],
+                             fields["dport"], fields["timestamp"])
+        return {
+            "state": "challenged",
+            "stage": "backlog",
+            "reason": "backlog_full",
+            "stages": list(STAGES[:4]),
+            "action": "cookie",
+            "src": fields["src"],
+            "sport": fields["sport"],
+            "cookie": cookie,
+            "backlog": fields["half_open"],
+            "mode": state["mode"],
+            "mss": fields["mss"],
+        }
+    # Room in the queue, or an exempt peer whose attempts are neither counted
+    # nor budget-limited.  Accept and record the half-open transition; the
+    # reported backlog comes from the same counting rule as backlog_after.
     return {
         "state": "accepted",
         "stage": "emit",
